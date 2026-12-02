@@ -8,7 +8,7 @@ import {BNPLManager} from "../src/BNPLManager.sol";
 import {AllowanceAuth} from "../src/strategies/AllowanceAuth.sol";
 import {PermitAuth} from "../src/strategies/PermitAuth.sol";
 import {MerkleScheduleAuth} from "../src/strategies/MerkleScheduleAuth.sol";
-import {EIP3009Auth} from "../src/strategies/EIP3009Auth.sol";
+import {ERC_3009_Auth} from "../src/strategies/ERC_3009_Auth.sol";
 import {IPaymentAuth} from "../src/interfaces/IPaymentAuth.sol";
 import {IBNPL} from "../src/interfaces/IBNPL.sol";
 
@@ -95,7 +95,9 @@ contract MockEIP3009Token is ERC20 {
         uint256 validAfter,
         uint256 validBefore,
         bytes32 nonce,
-        bytes calldata signature
+        uint8 v,
+        bytes32 r,
+        bytes32 s
     ) external {
         require(msg.sender == to, "EIP3009: caller must be the payee");
         require(block.timestamp > validAfter, "EIP3009: authorization not yet valid");
@@ -114,7 +116,7 @@ contract MockEIP3009Token is ERC20 {
         ));
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", DOMAIN_SEPARATOR, structHash));
 
-        address recovered = _recoverSigner(digest, signature);
+        address recovered = ecrecover(digest, v, r, s);
         require(recovered == from, "EIP3009: invalid signature");
 
         // Mark nonce as used
@@ -124,7 +126,7 @@ contract MockEIP3009Token is ERC20 {
         _transfer(from, to, value);
     }
 
-    function _recoverSigner(bytes32 digest, bytes calldata sig)
+    function _recoverSigner_UNUSED(bytes32 digest, bytes calldata sig)
         internal pure returns (address)
     {
         require(sig.length == 65, "EIP3009: invalid signature length");
@@ -177,7 +179,7 @@ contract BNPLTestBase is Test {
     AllowanceAuth    public allowanceAuth;
     PermitAuth       public permitAuth;
     MerkleScheduleAuth public merkleAuth;
-    EIP3009Auth      public eip3009Auth;
+    ERC_3009_Auth      public erc3009Auth;
 
     MockERC20        public token;
     MockERC20Permit  public permitToken;
@@ -200,14 +202,14 @@ contract BNPLTestBase is Test {
     uint256 constant LATE_FEE_BPS      = 500;        // 5%
 
     function setUp() public virtual {
-        // Deploy strategies
+        // Deploy manager first (strategies need its address)
+        manager = new BNPLManager();
+
+        // Deploy strategies with manager address for access control
         allowanceAuth = new AllowanceAuth();
         permitAuth    = new PermitAuth();
-        merkleAuth    = new MerkleScheduleAuth();
-        eip3009Auth   = new EIP3009Auth();
-
-        // Deploy manager
-        manager = new BNPLManager();
+        merkleAuth    = new MerkleScheduleAuth(address(manager));
+        erc3009Auth   = new ERC_3009_Auth(address(manager));
 
         // Deploy tokens
         token        = new MockERC20();
@@ -868,6 +870,8 @@ contract TestMerkleScheduleAuth is BNPLTestBase {
 
         // Register schedule BEFORE createOrder (in same tx via multicall in prod,
         // here we do it sequentially since test timestamps don't advance)
+        // MerkleScheduleAuth now requires caller to be the BNPL contract
+        vm.prank(address(manager));
         merkle.registerSchedule(
             predictedOrderId,
             merkleRoot,
@@ -986,6 +990,7 @@ contract TestMerkleScheduleAuth is BNPLTestBase {
     }
 
     function test_registerScheduleTwice_reverts() public {
+        vm.prank(address(manager));
         vm.expectRevert("MerkleScheduleAuth: schedule already registered");
         merkle.registerSchedule(orderId, merkleRoot, bytes("ipfs://QmOther"));
     }
@@ -1184,11 +1189,11 @@ contract TestParameterValidation is BNPLTestBase {
 }
 
 // ============================================================
-// Test Suite 7 — Strategy: EIP3009Auth (down) + AllowanceAuth (install)
+// Test Suite 7 — Strategy: ERC_3009_Auth (down) + AllowanceAuth (install)
 // EIP-3009 receiveWithAuthorization for USDC-style tokens
 // ============================================================
 
-contract TestEIP3009Auth is BNPLTestBase {
+contract TestERC_3009_Auth is BNPLTestBase {
 
     bytes32 orderId;
 
@@ -1215,7 +1220,7 @@ contract TestEIP3009Auth is BNPLTestBase {
         uint256 validAfter,
         uint256 validBefore,
         bytes32 nonce
-    ) internal view returns (bytes memory sig) {
+    ) internal view returns (uint8 v, bytes32 r, bytes32 s) {
         bytes32 structHash = keccak256(abi.encode(
             RECEIVE_WITH_AUTHORIZATION_TYPEHASH,
             from,
@@ -1230,8 +1235,7 @@ contract TestEIP3009Auth is BNPLTestBase {
             eip3009Token.DOMAIN_SEPARATOR(),
             structHash
         ));
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerPk, digest);
-        return abi.encodePacked(r, s, v);
+        (v, r, s) = vm.sign(signerPk, digest);
     }
 
     function _createOrderWithEIP3009() internal returns (bytes32) {
@@ -1241,30 +1245,30 @@ contract TestEIP3009Auth is BNPLTestBase {
         bytes32 nonce = keccak256(abi.encode(customer, block.timestamp, "down"));
 
         // Sign the EIP-3009 authorization for the down payment
-        // `to` must be the eip3009Auth contract address
-        bytes memory eip3009Sig = _signReceiveWithAuthorization(
+        // `to` must be the erc3009Auth contract address
+        (uint8 v, bytes32 r, bytes32 s) = _signReceiveWithAuthorization(
             customerPk,
             customer,           // from
-            address(eip3009Auth), // to = strategy contract
+            address(erc3009Auth), // to = strategy contract
             downPayment,
             validAfter,
             validBefore,
             nonce
         );
 
-        // Encode authData for EIP3009Auth
+        // Encode authData for ERC_3009_Auth (v, r, s format)
         bytes memory downPaymentAuthData = abi.encode(
             validAfter,
             validBefore,
             nonce,
-            eip3009Sig
+            v, r, s
         );
 
         // Sign the BNPL OrderAuthorization
         bytes memory orderSig = _signOrderAuthorization(
             customerPk, merchant, address(eip3009Token), TOTAL_AMOUNT, INSTALLMENTS,
             DOWN_PAYMENT_BPS, INSTALLMENT_PERIOD, GRACE_PERIOD, LATE_FEE_BPS,
-            address(eip3009Auth), address(allowanceAuth),
+            address(erc3009Auth), address(allowanceAuth),
             manager.authorizationNonce(customer),
             validBefore
         );
@@ -1273,7 +1277,7 @@ contract TestEIP3009Auth is BNPLTestBase {
         return manager.createOrder(
             customer, address(eip3009Token), TOTAL_AMOUNT, INSTALLMENTS,
             DOWN_PAYMENT_BPS, INSTALLMENT_PERIOD, GRACE_PERIOD, LATE_FEE_BPS,
-            address(eip3009Auth),
+            address(erc3009Auth),
             address(allowanceAuth),
             validBefore,
             orderSig,
@@ -1327,7 +1331,7 @@ contract TestEIP3009Auth is BNPLTestBase {
 
         // Nonce should not be used yet
         assertFalse(
-            eip3009Auth.isNonceUsed(address(eip3009Token), customer, nonce),
+            erc3009Auth.isNonceUsed(address(eip3009Token), customer, nonce),
             "nonce should not be used before order"
         );
 
@@ -1335,19 +1339,19 @@ contract TestEIP3009Auth is BNPLTestBase {
         uint256 validAfter = 0;
         uint256 validBefore = block.timestamp + 1 hours;
 
-        bytes memory eip3009Sig = _signReceiveWithAuthorization(
-            customerPk, customer, address(eip3009Auth), downPayment,
+        (uint8 v, bytes32 r, bytes32 s) = _signReceiveWithAuthorization(
+            customerPk, customer, address(erc3009Auth), downPayment,
             validAfter, validBefore, nonce
         );
 
         bytes memory downPaymentAuthData = abi.encode(
-            validAfter, validBefore, nonce, eip3009Sig
+            validAfter, validBefore, nonce, v, r, s
         );
 
         bytes memory orderSig = _signOrderAuthorization(
             customerPk, merchant, address(eip3009Token), TOTAL_AMOUNT, INSTALLMENTS,
             DOWN_PAYMENT_BPS, INSTALLMENT_PERIOD, GRACE_PERIOD, LATE_FEE_BPS,
-            address(eip3009Auth), address(allowanceAuth),
+            address(erc3009Auth), address(allowanceAuth),
             manager.authorizationNonce(customer), validBefore
         );
 
@@ -1355,13 +1359,13 @@ contract TestEIP3009Auth is BNPLTestBase {
         manager.createOrder(
             customer, address(eip3009Token), TOTAL_AMOUNT, INSTALLMENTS,
             DOWN_PAYMENT_BPS, INSTALLMENT_PERIOD, GRACE_PERIOD, LATE_FEE_BPS,
-            address(eip3009Auth), address(allowanceAuth),
+            address(erc3009Auth), address(allowanceAuth),
             validBefore, orderSig, downPaymentAuthData
         );
 
         // Nonce should now be used
         assertTrue(
-            eip3009Auth.isNonceUsed(address(eip3009Token), customer, nonce),
+            erc3009Auth.isNonceUsed(address(eip3009Token), customer, nonce),
             "nonce should be used after order"
         );
     }
@@ -1372,19 +1376,19 @@ contract TestEIP3009Auth is BNPLTestBase {
         uint256 validBefore = block.timestamp + 1 hours;
         bytes32 nonce = keccak256(abi.encode(customer, block.timestamp, "expired"));
 
-        bytes memory eip3009Sig = _signReceiveWithAuthorization(
-            customerPk, customer, address(eip3009Auth), downPayment,
+        (uint8 v, bytes32 r, bytes32 s) = _signReceiveWithAuthorization(
+            customerPk, customer, address(erc3009Auth), downPayment,
             validAfter, validBefore, nonce
         );
 
         bytes memory downPaymentAuthData = abi.encode(
-            validAfter, validBefore, nonce, eip3009Sig
+            validAfter, validBefore, nonce, v, r, s
         );
 
         bytes memory orderSig = _signOrderAuthorization(
             customerPk, merchant, address(eip3009Token), TOTAL_AMOUNT, INSTALLMENTS,
             DOWN_PAYMENT_BPS, INSTALLMENT_PERIOD, GRACE_PERIOD, LATE_FEE_BPS,
-            address(eip3009Auth), address(allowanceAuth),
+            address(erc3009Auth), address(allowanceAuth),
             manager.authorizationNonce(customer), validBefore
         );
 
@@ -1396,7 +1400,7 @@ contract TestEIP3009Auth is BNPLTestBase {
         manager.createOrder(
             customer, address(eip3009Token), TOTAL_AMOUNT, INSTALLMENTS,
             DOWN_PAYMENT_BPS, INSTALLMENT_PERIOD, GRACE_PERIOD, LATE_FEE_BPS,
-            address(eip3009Auth), address(allowanceAuth),
+            address(erc3009Auth), address(allowanceAuth),
             validBefore + 2 hours, // extend order deadline but auth is expired
             orderSig,
             downPaymentAuthData
@@ -1409,19 +1413,19 @@ contract TestEIP3009Auth is BNPLTestBase {
         uint256 validBefore = block.timestamp + 1 hours;
         bytes32 nonce = keccak256(abi.encode(customer, block.timestamp, "replay"));
 
-        bytes memory eip3009Sig = _signReceiveWithAuthorization(
-            customerPk, customer, address(eip3009Auth), downPayment,
+        (uint8 v, bytes32 r, bytes32 s) = _signReceiveWithAuthorization(
+            customerPk, customer, address(erc3009Auth), downPayment,
             validAfter, validBefore, nonce
         );
 
         bytes memory downPaymentAuthData = abi.encode(
-            validAfter, validBefore, nonce, eip3009Sig
+            validAfter, validBefore, nonce, v, r, s
         );
 
         bytes memory orderSig = _signOrderAuthorization(
             customerPk, merchant, address(eip3009Token), TOTAL_AMOUNT, INSTALLMENTS,
             DOWN_PAYMENT_BPS, INSTALLMENT_PERIOD, GRACE_PERIOD, LATE_FEE_BPS,
-            address(eip3009Auth), address(allowanceAuth),
+            address(erc3009Auth), address(allowanceAuth),
             manager.authorizationNonce(customer), validBefore
         );
 
@@ -1430,7 +1434,7 @@ contract TestEIP3009Auth is BNPLTestBase {
         manager.createOrder(
             customer, address(eip3009Token), TOTAL_AMOUNT, INSTALLMENTS,
             DOWN_PAYMENT_BPS, INSTALLMENT_PERIOD, GRACE_PERIOD, LATE_FEE_BPS,
-            address(eip3009Auth), address(allowanceAuth),
+            address(erc3009Auth), address(allowanceAuth),
             validBefore, orderSig, downPaymentAuthData
         );
 
@@ -1438,7 +1442,7 @@ contract TestEIP3009Auth is BNPLTestBase {
         bytes memory orderSig2 = _signOrderAuthorization(
             customerPk, merchant, address(eip3009Token), TOTAL_AMOUNT, INSTALLMENTS,
             DOWN_PAYMENT_BPS, INSTALLMENT_PERIOD, GRACE_PERIOD, LATE_FEE_BPS,
-            address(eip3009Auth), address(allowanceAuth),
+            address(erc3009Auth), address(allowanceAuth),
             manager.authorizationNonce(customer), validBefore
         );
 
@@ -1448,7 +1452,7 @@ contract TestEIP3009Auth is BNPLTestBase {
         manager.createOrder(
             customer, address(eip3009Token), TOTAL_AMOUNT, INSTALLMENTS,
             DOWN_PAYMENT_BPS, INSTALLMENT_PERIOD, GRACE_PERIOD, LATE_FEE_BPS,
-            address(eip3009Auth), address(allowanceAuth),
+            address(erc3009Auth), address(allowanceAuth),
             validBefore, orderSig2, downPaymentAuthData
         );
     }

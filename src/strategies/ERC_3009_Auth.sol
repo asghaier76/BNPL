@@ -26,7 +26,9 @@ interface IEIP3009 {
         uint256 validAfter,
         uint256 validBefore,
         bytes32 nonce,
-        bytes calldata signature
+        uint8 v,
+        bytes32 r,
+        bytes32 s
     ) external;
 
     /**
@@ -42,7 +44,7 @@ interface IEIP3009 {
 }
 
 /**
- * @title EIP3009Auth
+ * @title ERC_3009_Auth
  * @notice IPaymentAuth strategy using EIP-3009 receiveWithAuthorization.
  *
  * @dev Uses receiveWithAuthorization (not transferWithAuthorization) to
@@ -51,8 +53,6 @@ interface IEIP3009 {
  *
  *      Token support: USDC v2+, EURC, and other EIP-3009 tokens.
  *      Not compatible with USDT, WETH, or tokens lacking EIP-3009 support.
- *
- *      EIP-3009 remains in Draft status. Monitor for spec changes.
  *
  *      IMPORTANT: receiveWithAuthorization requires msg.sender == to at the
  *      token contract level. Since this contract calls the token directly,
@@ -65,7 +65,9 @@ interface IEIP3009 {
  *          uint256 validAfter,    // timestamp after which auth is valid (0 = immediately)
  *          uint256 validBefore,   // timestamp before which auth is valid (use deadline)
  *          bytes32 nonce,         // random 32-byte nonce, unique per authorization
- *          bytes   signature      // EIP-712 sig over ReceiveWithAuthorization struct
+ *          uint8   v,             // signature v component
+ *          bytes32 r,             // signature r component
+ *          bytes32 s              // signature s component
  *      )
  *
  * ReceiveWithAuthorization EIP-712 type string:
@@ -76,9 +78,15 @@ interface IEIP3009 {
  * verifyingContract = token address) — NOT this contract's domain.
  * The customer must sign using the token's EIP-712 domain.
  */
-contract EIP3009Auth is IPaymentAuth, ReentrancyGuard {
+contract ERC_3009_Auth is IPaymentAuth, ReentrancyGuard {
 
-    bytes4 public constant AUTH_TYPE_ID = bytes4(keccak256("EIP3009Auth"));
+    bytes4 public constant AUTH_TYPE_ID = bytes4(keccak256("ERC_3009_Auth"));
+
+    address public immutable bnplContract;
+
+    constructor(address _bnplContract) {
+        bnplContract = _bnplContract;
+    }
 
     // ============ IPaymentAuth ============
 
@@ -97,14 +105,16 @@ contract EIP3009Auth is IPaymentAuth, ReentrancyGuard {
      *          uint256 validAfter,
      *          uint256 validBefore,
      *          bytes32 nonce,
-     *          bytes   signature
+     *          uint8   v,
+     *          bytes32 r,
+     *          bytes32 s
      *      )
      *
      * @param payer      Address that signed the authorization (the `from` field).
      * @param recipient  Address receiving tokens (merchant). Tokens are forwarded here.
      * @param token      EIP-3009 token address (e.g. USDC).
      * @param amount     Exact transfer amount — must match the `value` in the authorization.
-     * @param authData   ABI-encoded (validAfter, validBefore, nonce, signature).
+     * @param authData   ABI-encoded (validAfter, validBefore, nonce, v, r, s).
      */
     function pullPayment(
         address payer,
@@ -113,12 +123,16 @@ contract EIP3009Auth is IPaymentAuth, ReentrancyGuard {
         uint256 amount,
         bytes calldata authData
     ) external override nonReentrant returns (bool) {
+        require(msg.sender == bnplContract, "ERC_3009_Auth: only BNPL contract");
+
         (
             uint256 validAfter,
             uint256 validBefore,
             bytes32 nonce,
-            bytes memory signature
-        ) = abi.decode(authData, (uint256, uint256, bytes32, bytes));
+            uint8 v,
+            bytes32 r,
+            bytes32 s
+        ) = abi.decode(authData, (uint256, uint256, bytes32, uint8, bytes32, bytes32));
 
         // receiveWithAuthorization requires msg.sender == to.
         // The authorization's `to` field must be this contract's address.
@@ -130,7 +144,9 @@ contract EIP3009Auth is IPaymentAuth, ReentrancyGuard {
             validAfter,
             validBefore,
             nonce,
-            signature
+            v,
+            r,
+            s
         );
 
         // Forward tokens to the actual recipient (merchant)
@@ -144,7 +160,7 @@ contract EIP3009Auth is IPaymentAuth, ReentrancyGuard {
         );
         require(
             success && (data.length == 0 || abi.decode(data, (bool))),
-            "EIP3009Auth: transfer to recipient failed"
+            "ERC_3009_Auth: transfer to recipient failed"
         );
 
         return true;
